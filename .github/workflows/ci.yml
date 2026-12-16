@@ -1,0 +1,229 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.artifact }})
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: pierdanull-linux-x86_64-baseline
+            target: x86_64-unknown-linux-musl
+            cpu: x86-64
+            apt_pkgs: musl-tools
+            smoke_test: true
+
+          - artifact: pierdanull-linux-x86_64-v2
+            target: x86_64-unknown-linux-musl
+            cpu: x86-64-v2
+            apt_pkgs: musl-tools
+            smoke_test: true
+
+          - artifact: pierdanull-linux-x86_64-v3
+            target: x86_64-unknown-linux-musl
+            cpu: x86-64-v3
+            apt_pkgs: musl-tools
+            smoke_test: true
+
+          - artifact: pierdanull-linux-x86_64-v4
+            target: x86_64-unknown-linux-musl
+            cpu: x86-64-v4
+            apt_pkgs: musl-tools
+            smoke_test: false
+
+          - artifact: pierdanull-linux-aarch64-baseline
+            target: aarch64-unknown-linux-musl
+            cpu: generic
+            apt_pkgs: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            smoke_test: false
+
+          - artifact: pierdanull-linux-aarch64-neoverse-n1
+            target: aarch64-unknown-linux-musl
+            cpu: neoverse-n1
+            apt_pkgs: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+            smoke_test: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install target C/musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.apt_pkgs }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-${{ matrix.cpu }}
+
+      # Scope target-cpu strictly to the target triple so host build.rs / proc-macros
+      # never execute instructions unsupported by the CI runner (e.g. AVX-512 on x86-64-v4).
+      - name: Build release binary
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          CFLAGS_aarch64_unknown_linux_musl: -DNDEBUG -fno-stack-protector
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          upper_target="$(printf '%s' '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')"
+          export "CARGO_TARGET_${upper_target}_RUSTFLAGS=-C target-cpu=${{ matrix.cpu }} -C target-feature=+crt-static"
+          cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Verify static ELF linkage
+        run: |
+          bin="target/${{ matrix.target }}/release/pierdanull"
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "Expected static ELF binary, but dynamic INTERP segment was found" >&2
+            exit 1
+          fi
+
+      - name: Golden-hash smoke test
+        if: matrix.smoke_test
+        run: |
+          bin="target/${{ matrix.target }}/release/pierdanull"
+          err_out="$("$bin" --rng-seed 42 1mb 2>&1 >/dev/null)"
+          echo "$err_out"
+          [[ "$err_out" == *"60f83211671e9f3e29d099a27085517177ae8104"* ]]
+
+      - name: Package archive & SHA-256
+        run: |
+          mkdir -p dist
+          archive="${{ matrix.artifact }}.tar.gz"
+          cp "target/${{ matrix.target }}/release/pierdanull" dist/pierdanull
+          chmod +x dist/pierdanull
+          (
+            cd dist
+            tar -czf "$archive" pierdanull
+            rm pierdanull
+            sha256sum "$archive" > "${archive}.sha256"
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.artifact }}.*
+          if-no-files-found: error
+
+  container:
+    name: Container Build (Baseline & x86-64-v3)
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        if: github.event_name != 'pull_request'
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Set lowercase GHCR image name
+        id: meta
+        run: |
+          image="ghcr.io/$(printf '%s' '${{ github.repository }}' | tr 'A-Z' 'a-z')"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="latest"
+          fi
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (& push) portable baseline image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ github.event_name != 'pull_request' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=baseline
+          cache-to: type=gha,mode=max,scope=baseline
+
+      - name: Build (& push) modern x86-64-v3 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          build-args: TARGET_CPU=x86-64-v3
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}-x86-64-v3
+          cache-from: type=gha,scope=x86-64-v3
+          cache-to: type=gha,mode=max,scope=x86-64-v3
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
